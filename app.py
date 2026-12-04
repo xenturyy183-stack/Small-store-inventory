@@ -1440,7 +1440,6 @@ def logout():
 
 
 @app.get("/download/mobile-app")
-@login_required
 def download_mobile_app():
     if not MOBILE_APP_FILE.is_file():
         return "The Android app download is not available yet.", 404

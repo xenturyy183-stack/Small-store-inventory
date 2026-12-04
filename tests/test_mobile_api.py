@@ -254,9 +254,9 @@ class MobileApiTests(unittest.TestCase):
         self.assertEqual(invalid_credentials.status_code, 401)
         self.assertEqual(non_json.status_code, 415)
 
-    def test_android_app_download_is_conditional_and_login_protected(self):
+    def test_android_app_download_is_conditional_and_public(self):
         response = self.client.get("/download/mobile-app")
-        self.assertEqual(response.status_code, 302)
+        self.assertEqual(response.status_code, 404)
 
         with tempfile.NamedTemporaryFile(suffix=".apk", delete=False) as apk_file:
             apk_file.write(b"test apk content")
@@ -267,10 +267,7 @@ class MobileApiTests(unittest.TestCase):
             login_page = self.client.get("/login")
             self.assertIn(b"Download the Android app", login_page.data)
 
-            download_client = inventory_app.app.test_client()
-            with download_client.session_transaction() as session:
-                session["user_id"] = self.owner_id
-            download = download_client.get("/download/mobile-app")
+            download = self.client.get("/download/mobile-app")
             self.assertEqual(download.status_code, 200)
             self.assertEqual(
                 download.mimetype,
