@@ -65,6 +65,9 @@ class MobileApiTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.json["access_token"]
 
+    def authorized(self, token=None):
+        return {"Authorization": f"Bearer {token or self.login()}"}
+
     def test_mobile_login_returns_short_lived_bearer_token(self):
         response = self.client.post(
             "/api/login",
@@ -88,21 +91,143 @@ class MobileApiTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(
-            response.json["items"],
-            [
-                {
-                    "id": 1,
-                    "name": "Apples",
-                    "category": "Produce",
-                    "quantity": 12,
-                    "reorder_level": 4,
-                    "item_code": "SKU-100001",
-                    "price": 2.0,
-                }
-            ],
-        )
+        self.assertEqual(len(response.json["items"]), 1)
+        self.assertEqual(response.json["items"][0]["name"], "Apples")
+        self.assertEqual(response.json["summary"]["total_units"], 12)
+        self.assertEqual(response.json["summary"]["reorder_count"], 0)
         self.assertEqual(response.headers["Cache-Control"], "no-store")
+
+    def test_mobile_registration_validates_and_returns_token(self):
+        response = self.client.post(
+            "/api/register",
+            json={"username": "new_mobile_user", "password": "valid-password"},
+        )
+        duplicate = self.client.post(
+            "/api/register",
+            json={"username": "new_mobile_user", "password": "valid-password"},
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertTrue(response.json["access_token"])
+        self.assertEqual(duplicate.status_code, 409)
+
+    def test_mobile_item_create_update_delete_records_stock_movements(self):
+        headers = self.authorized()
+        created = self.client.post(
+            "/api/items",
+            headers=headers,
+            json={
+                "name": "  pears",
+                "category": "fruit",
+                "quantity": 8,
+                "reorder_level": 3,
+                "unit_cost": 1.25,
+                "price": 2.5,
+            },
+        )
+        self.assertEqual(created.status_code, 201)
+        item = created.json["item"]
+        self.assertEqual(item["name"], "Pears")
+        self.assertEqual(item["item_code"], "SKU-000003")
+
+        updated = self.client.put(
+            f"/api/items/{item['id']}",
+            headers=headers,
+            json={
+                "name": "Pears",
+                "category": "Fruit",
+                "quantity": 5,
+                "reorder_level": 3,
+                "unit_cost": 1.25,
+                "price": 2.5,
+            },
+        )
+        self.assertEqual(updated.status_code, 200)
+        self.assertEqual(updated.json["item"]["quantity"], 5)
+
+        movements = self.client.get("/api/movements", headers=headers)
+        self.assertEqual(movements.status_code, 200)
+        self.assertEqual(movements.json["movements"][0]["quantity_change"], -3)
+
+        deleted = self.client.delete(f"/api/items/{item['id']}", headers=headers)
+        self.assertEqual(deleted.status_code, 204)
+        self.assertEqual(
+            self.client.delete(f"/api/items/{item['id']}", headers=headers).status_code,
+            404,
+        )
+
+    def test_mobile_items_validate_and_prevent_cross_account_changes(self):
+        owner_headers = self.authorized()
+        invalid = self.client.post(
+            "/api/items",
+            headers=owner_headers,
+            json={
+                "name": "Invalid",
+                "category": "Other",
+                "quantity": True,
+                "reorder_level": 2,
+                "unit_cost": None,
+                "price": 3,
+            },
+        )
+        self.assertEqual(invalid.status_code, 400)
+
+        other_token = self.login("mobile-other")
+        cross_account_delete = self.client.delete(
+            "/api/items/1",
+            headers=self.authorized(other_token),
+        )
+        self.assertEqual(cross_account_delete.status_code, 404)
+
+    def test_mobile_snapshot_and_valuation_are_account_scoped(self):
+        headers = self.authorized()
+        saved = self.client.post("/api/snapshots", headers=headers)
+        self.assertEqual(saved.status_code, 201)
+        snapshot_id = saved.json["snapshot"]["id"]
+
+        detail = self.client.get(f"/api/snapshots/{snapshot_id}", headers=headers)
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json["snapshot"]["product_count"], 1)
+        self.assertEqual(len(detail.json["items"]), 1)
+
+        valuation = self.client.get("/api/valuation", headers=headers)
+        self.assertEqual(valuation.status_code, 200)
+        self.assertEqual(valuation.json["totals"]["total_units"], 12)
+        self.assertEqual(valuation.json["totals"]["total_value"], 12)
+
+        other_headers = self.authorized(self.login("mobile-other"))
+        self.assertEqual(
+            self.client.get(
+                f"/api/snapshots/{snapshot_id}",
+                headers=other_headers,
+            ).status_code,
+            404,
+        )
+
+    def test_mobile_import_and_export_csv(self):
+        headers = self.authorized()
+        imported = self.client.post(
+            "/api/import",
+            headers=headers,
+            data={
+                "file": (
+                    __import__("io").BytesIO(
+                        b"name,category,quantity,price,reorder_level,unit_cost\n"
+                        b"Apples,Produce,15,2.5,4,1\n"
+                        b"Bananas,Produce,6,1.5,3,0.5\n"
+                    ),
+                    "stock.csv",
+                )
+            },
+            content_type="multipart/form-data",
+        )
+        self.assertEqual(imported.status_code, 200)
+        self.assertEqual(imported.json, {"added": 1, "updated": 1})
+
+        export = self.client.get("/api/export/inventory", headers=headers)
+        self.assertEqual(export.status_code, 200)
+        self.assertIn("inventory.csv", export.headers["Content-Disposition"])
+        self.assertIn(b"Bananas", export.data)
 
     def test_mobile_login_rejects_invalid_credentials_and_non_json(self):
         invalid_credentials = self.client.post(

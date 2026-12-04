@@ -227,7 +227,10 @@ def spreadsheet_text(value):
 
 @app.before_request
 def protect_post_requests():
-    if request.method == "POST" and request.endpoint != "api_login":
+    if (
+        request.method == "POST"
+        and not (request.endpoint or "").startswith("api_")
+    ):
         submitted_token = request.form.get("csrf_token", "")
         stored_token = session.get("_csrf_token", "")
         if not stored_token or not secrets.compare_digest(submitted_token, stored_token):
@@ -287,6 +290,72 @@ def api_token_required(view):
         return view(**kwargs)
 
     return wrapped_view
+
+
+def api_error(message, status):
+    return jsonify(error=message), status
+
+
+def api_read_item_payload(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("Send product details as a JSON object.")
+
+    name = payload.get("name")
+    category = payload.get("category")
+    quantity = payload.get("quantity")
+    reorder_level = payload.get("reorder_level")
+    unit_cost = payload.get("unit_cost")
+    price = payload.get("price")
+
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Enter an item name.")
+    if not isinstance(category, str) or not category.strip():
+        raise ValueError("Enter an item category.")
+    name = name.strip()
+    category = category.strip()
+    name = name[:1].upper() + name[1:]
+    category = category[:1].upper() + category[1:]
+    if len(category) > 50:
+        raise ValueError("Category must be 50 characters or fewer.")
+    if type(quantity) is not int:
+        raise ValueError("Quantity must be a whole number.")
+    if type(reorder_level) is not int:
+        raise ValueError("Reorder level must be a whole number.")
+    if quantity < 0:
+        raise ValueError("Quantity cannot be negative.")
+    if reorder_level < 0:
+        raise ValueError("Reorder level cannot be negative.")
+    if unit_cost is not None and (
+        isinstance(unit_cost, bool)
+        or not isinstance(unit_cost, (int, float))
+        or not math.isfinite(unit_cost)
+        or unit_cost < 0
+    ):
+        raise ValueError("Unit cost must be a non-negative number.")
+    if (
+        isinstance(price, bool)
+        or not isinstance(price, (int, float))
+        or not math.isfinite(price)
+        or price < 0
+    ):
+        raise ValueError("Unit price must be a non-negative number.")
+
+    return name, category, quantity, reorder_level, unit_cost, price
+
+
+def api_item_dict(item):
+    return dict(item)
+
+
+def api_load_item(connection, user_id, item_id):
+    return connection.execute(
+        """
+        SELECT id, name, category, quantity, reorder_level, item_code, unit_cost, price
+        FROM items
+        WHERE id = ? AND user_id = ?
+        """,
+        (item_id, user_id),
+    ).fetchone()
 
 
 def import_legacy_inventory(connection, user_id):
@@ -653,23 +722,708 @@ def api_login():
     return response
 
 
+@app.post("/api/register")
+def api_register():
+    if not request.is_json:
+        return api_error("Send account details as JSON.", 415)
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return api_error("A JSON object with username and password is required.", 400)
+
+    username = payload.get("username")
+    password = payload.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return api_error("Username and password must be strings.", 400)
+    username = username.strip().lower()
+    if not re.fullmatch(r"[a-z0-9_]{3,32}", username):
+        return api_error(
+            "Username must be 3–32 characters: letters, numbers, or underscores.",
+            400,
+        )
+    if len(password) < 8:
+        return api_error("Password must be at least 8 characters.", 400)
+
+    try:
+        with closing(connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            first_user = connection.execute(
+                "SELECT COUNT(*) FROM users"
+            ).fetchone()[0] == 0
+            cursor = connection.execute(
+                "INSERT INTO users (username, password_hash) VALUES (?, ?)",
+                (username, generate_password_hash(password)),
+            )
+            if first_user:
+                import_legacy_inventory(connection, cursor.lastrowid)
+            connection.commit()
+    except sqlite3.IntegrityError:
+        return api_error("That username is already taken.", 409)
+    except (OSError, RuntimeError, sqlite3.Error):
+        app.logger.exception("Could not register mobile account")
+        return api_error("Could not create the account. Please try again.", 500)
+
+    response = jsonify(
+        access_token=api_token_serializer().dumps({"user_id": cursor.lastrowid}),
+        token_type="Bearer",
+        expires_in=API_TOKEN_MAX_AGE_SECONDS,
+    )
+    response.status_code = 201
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
 @app.get("/api/items")
 @api_token_required
 def api_items():
+    search = request.args.get("search", "").strip()
+    category = request.args.get("category", "").strip()
     with closing(connect_db()) as connection:
+        conditions = ["user_id = ?"]
+        parameters = [g.api_user["id"]]
+        if search:
+            conditions.append("name LIKE ? ESCAPE '\\'")
+            parameters.append(
+                "%"
+                + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+                + "%"
+            )
+        if category:
+            conditions.append("category = ? COLLATE NOCASE")
+            parameters.append(category)
         items = connection.execute(
-            """
-            SELECT id, name, category, quantity, reorder_level, item_code, price
+            f"""
+            SELECT id, name, category, quantity, reorder_level,
+                   item_code, unit_cost, price
             FROM items
-            WHERE user_id = ?
+            WHERE {" AND ".join(conditions)}
             ORDER BY id
+            """,
+            parameters,
+        ).fetchall()
+        categories = connection.execute(
+            """
+            SELECT MIN(category) AS category FROM items
+            WHERE user_id = ?
+            GROUP BY category COLLATE NOCASE
+            ORDER BY category COLLATE NOCASE
             """,
             (g.api_user["id"],),
         ).fetchall()
 
-    response = jsonify(items=[dict(item) for item in items])
+    response = jsonify(
+        items=[api_item_dict(item) for item in items],
+        categories=[row["category"] for row in categories],
+        summary={
+            "total_units": sum(item["quantity"] for item in items),
+            "product_types": len(items),
+            "listed_value": sum(item["quantity"] * item["price"] for item in items),
+            "reorder_count": sum(
+                item["quantity"] <= item["reorder_level"] for item in items
+            ),
+        },
+    )
     response.headers["Cache-Control"] = "no-store"
     return response
+
+
+@app.post("/api/items")
+@api_token_required
+def api_add_item():
+    try:
+        name, category, quantity, reorder_level, unit_cost, price = (
+            api_read_item_payload(request.get_json(silent=True))
+        )
+    except ValueError as error:
+        return api_error(str(error), 400)
+
+    try:
+        with closing(connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute(
+                """
+                SELECT id, quantity, unit_cost FROM items
+                WHERE user_id = ? AND name = ? COLLATE NOCASE
+                """,
+                (g.api_user["id"], name),
+            ).fetchone()
+            if existing:
+                if unit_cost is None:
+                    unit_cost = existing["unit_cost"]
+                connection.execute(
+                    """
+                    UPDATE items
+                    SET name = ?, category = ?, quantity = ?, reorder_level = ?,
+                        unit_cost = ?, price = ?
+                    WHERE id = ? AND user_id = ?
+                    """,
+                    (
+                        name, category, quantity, reorder_level, unit_cost, price,
+                        existing["id"], g.api_user["id"],
+                    ),
+                )
+                quantity_change = quantity - existing["quantity"]
+                movement_type = (
+                    "Stock increased" if quantity_change > 0 else "Stock decreased"
+                )
+                record_stock_movement(
+                    connection, g.api_user["id"], existing["id"], name,
+                    movement_type, quantity_change, quantity,
+                )
+                item_id = existing["id"]
+                status = 200
+            else:
+                cursor = connection.execute(
+                    """
+                    INSERT INTO items
+                        (user_id, name, category, quantity, reorder_level, unit_cost, price)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        g.api_user["id"], name, category, quantity,
+                        reorder_level, unit_cost, price,
+                    ),
+                )
+                item_id = cursor.lastrowid
+                connection.execute(
+                    "UPDATE items SET item_code = ? WHERE id = ?",
+                    (format_item_code(item_id), item_id),
+                )
+                record_stock_movement(
+                    connection, g.api_user["id"], item_id, name,
+                    "Initial stock", quantity, quantity,
+                )
+                status = 201
+            item = api_load_item(connection, g.api_user["id"], item_id)
+            connection.commit()
+    except sqlite3.IntegrityError:
+        return api_error("Another item already uses that name or code.", 409)
+    except sqlite3.Error:
+        app.logger.exception("Could not save mobile inventory item")
+        return api_error("Could not save the item. Please try again.", 500)
+
+    return jsonify(item=api_item_dict(item)), status
+
+
+@app.put("/api/items/<int:item_id>")
+@api_token_required
+def api_update_item(item_id):
+    try:
+        name, category, quantity, reorder_level, unit_cost, price = (
+            api_read_item_payload(request.get_json(silent=True))
+        )
+    except ValueError as error:
+        return api_error(str(error), 400)
+
+    try:
+        with closing(connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = api_load_item(connection, g.api_user["id"], item_id)
+            if current is None:
+                return api_error("Item not found in your inventory.", 404)
+            duplicate = connection.execute(
+                """
+                SELECT id FROM items
+                WHERE user_id = ? AND name = ? COLLATE NOCASE AND id != ?
+                """,
+                (g.api_user["id"], name, item_id),
+            ).fetchone()
+            if duplicate:
+                return api_error(
+                    "Another item already uses that name. Edit that item instead.",
+                    409,
+                )
+            connection.execute(
+                """
+                UPDATE items
+                SET name = ?, category = ?, quantity = ?, reorder_level = ?,
+                    unit_cost = ?, price = ?
+                WHERE id = ? AND user_id = ?
+                """,
+                (
+                    name, category, quantity, reorder_level, unit_cost,
+                    price, item_id, g.api_user["id"],
+                ),
+            )
+            quantity_change = quantity - current["quantity"]
+            movement_type = (
+                "Stock increased" if quantity_change > 0 else "Stock decreased"
+            )
+            record_stock_movement(
+                connection, g.api_user["id"], item_id, name,
+                movement_type, quantity_change, quantity,
+            )
+            item = api_load_item(connection, g.api_user["id"], item_id)
+            connection.commit()
+    except sqlite3.Error:
+        app.logger.exception("Could not update mobile inventory item")
+        return api_error("Could not update the item. Please try again.", 500)
+
+    return jsonify(item=api_item_dict(item))
+
+
+@app.delete("/api/items/<int:item_id>")
+@api_token_required
+def api_delete_item(item_id):
+    try:
+        with closing(connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            item = api_load_item(connection, g.api_user["id"], item_id)
+            if item is None:
+                return api_error("Item not found in your inventory.", 404)
+            record_stock_movement(
+                connection, g.api_user["id"], item_id, item["name"],
+                "Item deleted", -item["quantity"], 0,
+            )
+            connection.execute(
+                "DELETE FROM items WHERE id = ? AND user_id = ?",
+                (item_id, g.api_user["id"]),
+            )
+            connection.commit()
+    except sqlite3.Error:
+        app.logger.exception("Could not delete mobile inventory item")
+        return api_error("Could not delete the item. Please try again.", 500)
+
+    return "", 204
+
+
+@app.get("/api/movements")
+@api_token_required
+def api_movements():
+    with closing(connect_db()) as connection:
+        movements = connection.execute(
+            """
+            SELECT id, item_name, movement_type, quantity_change,
+                   quantity_after, created_at
+            FROM stock_movements
+            WHERE user_id = ?
+            ORDER BY id DESC
+            LIMIT 200
+            """,
+            (g.api_user["id"],),
+        ).fetchall()
+    return jsonify(movements=[dict(row) for row in movements])
+
+
+@app.get("/api/snapshots")
+@api_token_required
+def api_snapshots():
+    with closing(connect_db()) as connection:
+        snapshots = connection.execute(
+            """
+            SELECT id, created_at, product_count, total_units, listed_value,
+                   cost_value, uncosted_count
+            FROM inventory_snapshots
+            WHERE user_id = ?
+            ORDER BY id DESC
+            """,
+            (g.api_user["id"],),
+        ).fetchall()
+    return jsonify(snapshots=[dict(row) for row in snapshots])
+
+
+@app.post("/api/snapshots")
+@api_token_required
+def api_save_snapshot():
+    try:
+        with closing(connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            items = connection.execute(
+                """
+                SELECT item_code, name, category, quantity, reorder_level,
+                       unit_cost, price
+                FROM items WHERE user_id = ?
+                ORDER BY category COLLATE NOCASE, name COLLATE NOCASE
+                """,
+                (g.api_user["id"],),
+            ).fetchall()
+            listed_value = sum(item["quantity"] * item["price"] for item in items)
+            cost_value = sum(
+                item["quantity"] * item["unit_cost"]
+                for item in items if item["unit_cost"] is not None
+            )
+            uncosted_count = sum(item["unit_cost"] is None for item in items)
+            cursor = connection.execute(
+                """
+                INSERT INTO inventory_snapshots (
+                    user_id, product_count, total_units, listed_value,
+                    cost_value, uncosted_count
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    g.api_user["id"], len(items),
+                    sum(item["quantity"] for item in items),
+                    listed_value, cost_value, uncosted_count,
+                ),
+            )
+            snapshot_id = cursor.lastrowid
+            connection.executemany(
+                """
+                INSERT INTO inventory_snapshot_items (
+                    snapshot_id, item_code, name, category, quantity,
+                    reorder_level, unit_cost, price
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                [
+                    (
+                        snapshot_id, item["item_code"], item["name"],
+                        item["category"], item["quantity"],
+                        item["reorder_level"], item["unit_cost"], item["price"],
+                    )
+                    for item in items
+                ],
+            )
+            snapshot = connection.execute(
+                """
+                SELECT id, created_at, product_count, total_units, listed_value,
+                       cost_value, uncosted_count
+                FROM inventory_snapshots WHERE id = ? AND user_id = ?
+                """,
+                (snapshot_id, g.api_user["id"]),
+            ).fetchone()
+            connection.commit()
+    except sqlite3.Error:
+        app.logger.exception("Could not save mobile inventory snapshot")
+        return api_error("Could not save the snapshot. Please try again.", 500)
+    return jsonify(snapshot=dict(snapshot)), 201
+
+
+@app.get("/api/snapshots/<int:snapshot_id>")
+@api_token_required
+def api_snapshot_detail(snapshot_id):
+    with closing(connect_db()) as connection:
+        snapshot = connection.execute(
+            """
+            SELECT id, created_at, product_count, total_units, listed_value,
+                   cost_value, uncosted_count
+            FROM inventory_snapshots
+            WHERE id = ? AND user_id = ?
+            """,
+            (snapshot_id, g.api_user["id"]),
+        ).fetchone()
+        if snapshot is None:
+            return api_error("Snapshot not found.", 404)
+        items = connection.execute(
+            """
+            SELECT item_code, name, category, quantity, reorder_level,
+                   unit_cost, price
+            FROM inventory_snapshot_items
+            WHERE snapshot_id = ?
+            ORDER BY category COLLATE NOCASE, name COLLATE NOCASE
+            """,
+            (snapshot_id,),
+        ).fetchall()
+    return jsonify(snapshot=dict(snapshot), items=[dict(item) for item in items])
+
+
+@app.get("/api/snapshots/<int:snapshot_id>/export")
+@api_token_required
+def api_export_snapshot(snapshot_id):
+    with closing(connect_db()) as connection:
+        snapshot = connection.execute(
+            """
+            SELECT id, created_at, product_count, total_units, listed_value,
+                   cost_value, uncosted_count
+            FROM inventory_snapshots
+            WHERE id = ? AND user_id = ?
+            """,
+            (snapshot_id, g.api_user["id"]),
+        ).fetchone()
+        if snapshot is None:
+            return api_error("Snapshot not found.", 404)
+        items = connection.execute(
+            """
+            SELECT item_code, name, category, quantity, reorder_level,
+                   unit_cost, price
+            FROM inventory_snapshot_items
+            WHERE snapshot_id = ?
+            ORDER BY category COLLATE NOCASE, name COLLATE NOCASE
+            """,
+            (snapshot_id,),
+        ).fetchall()
+
+    rows = [
+        (
+            "SNAPSHOT",
+            snapshot["id"],
+            snapshot["created_at"],
+            "",
+            "",
+            "",
+            snapshot["product_count"],
+            snapshot["uncosted_count"],
+            snapshot["total_units"],
+            "",
+            "",
+            "",
+            "",
+            snapshot["cost_value"],
+            snapshot["listed_value"],
+        )
+    ]
+    rows.extend(
+        (
+            "PRODUCT",
+            snapshot["id"],
+            snapshot["created_at"],
+            spreadsheet_text(item["item_code"]),
+            spreadsheet_text(item["name"]),
+            spreadsheet_text(item["category"]),
+            "",
+            "",
+            "",
+            item["quantity"],
+            item["reorder_level"],
+            item["unit_cost"] if item["unit_cost"] is not None else "",
+            item["price"],
+            (
+                item["quantity"] * item["unit_cost"]
+                if item["unit_cost"] is not None else ""
+            ),
+            item["quantity"] * item["price"],
+        )
+        for item in items
+    )
+    response = csv_attachment(
+        f"inventory-snapshot-{snapshot['id']}.csv",
+        (
+            "record_type", "snapshot_id", "saved_at_utc", "item_code",
+            "product", "category", "product_count", "products_without_cost",
+            "total_units", "quantity", "reorder_level", "unit_cost",
+            "unit_price", "cost_valuation", "listed_price_value",
+        ),
+        rows,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/valuation")
+@api_token_required
+def api_valuation():
+    report = load_valuation_report(g.api_user["id"])
+    return jsonify(
+        items=[dict(item) for item in report["items"]],
+        categories=[dict(category) for category in report["category_totals"]],
+        totals={
+            "total_value": report["total_value"],
+            "valued_products": report["valued_products"],
+            "uncosted_products": report["uncosted_products"],
+            "total_units": report["total_units"],
+            "listed_value": report["listed_value"],
+        },
+    )
+
+
+@app.get("/api/export/<string:report>")
+@api_token_required
+def api_export(report):
+    user_id = g.api_user["id"]
+    if report == "inventory":
+        with closing(connect_db()) as connection:
+            items = connection.execute(
+                """
+                SELECT item_code, name, category, quantity, reorder_level,
+                       unit_cost, price
+                FROM items WHERE user_id = ? ORDER BY id
+                """,
+                (user_id,),
+            ).fetchall()
+        response = csv_attachment(
+            "inventory.csv",
+            (
+                "item_code", "name", "category", "quantity",
+                "reorder_level", "unit_cost", "price",
+            ),
+            (
+                (
+                    item["item_code"], spreadsheet_text(item["name"]),
+                    spreadsheet_text(item["category"]), item["quantity"],
+                    item["reorder_level"],
+                    item["unit_cost"] if item["unit_cost"] is not None else "",
+                    item["price"],
+                )
+                for item in items
+            ),
+        )
+    elif report == "movements":
+        with closing(connect_db()) as connection:
+            movements = connection.execute(
+                """
+                SELECT item_name, movement_type, quantity_change,
+                       quantity_after, created_at
+                FROM stock_movements WHERE user_id = ? ORDER BY id DESC
+                """,
+                (user_id,),
+            ).fetchall()
+        response = csv_attachment(
+            "stock-movements.csv",
+            (
+                "date_time_utc", "item", "movement",
+                "quantity_change", "quantity_after",
+            ),
+            (
+                (
+                    movement["created_at"],
+                    spreadsheet_text(movement["item_name"]),
+                    spreadsheet_text(movement["movement_type"]),
+                    movement["quantity_change"],
+                    movement["quantity_after"],
+                )
+                for movement in movements
+            ),
+        )
+    elif report == "valuation":
+        valuation_report = load_valuation_report(user_id)
+        rows = [
+            (
+                "TOTAL", "", "", "", len(valuation_report["items"]),
+                valuation_report["uncosted_products"],
+                valuation_report["total_units"], "", "",
+                valuation_report["total_value"], valuation_report["listed_value"],
+            )
+        ]
+        rows.extend(
+            (
+                "CATEGORY", spreadsheet_text(category["category"]), "", "",
+                category["product_count"], category["uncosted_count"], "", "", "",
+                category["value"], category["listed_value"],
+            )
+            for category in valuation_report["category_totals"]
+        )
+        rows.extend(
+            (
+                "PRODUCT", spreadsheet_text(item["category"]),
+                spreadsheet_text(item["item_code"]), spreadsheet_text(item["name"]),
+                "", "", item["quantity"],
+                item["unit_cost"] if item["unit_cost"] is not None else "",
+                item["price"],
+                (
+                    item["quantity"] * item["unit_cost"]
+                    if item["unit_cost"] is not None else ""
+                ),
+                item["quantity"] * item["price"],
+            )
+            for item in valuation_report["items"]
+        )
+        response = csv_attachment(
+            "valuation-report.csv",
+            (
+                "record_type", "category", "item_code", "product",
+                "product_count", "products_without_cost", "on_hand",
+                "unit_cost", "unit_price", "cost_valuation",
+                "listed_price_value",
+            ),
+            rows,
+        )
+    else:
+        return api_error("Unknown export type.", 404)
+
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.post("/api/import")
+@api_token_required
+def api_import_inventory():
+    upload = request.files.get("file")
+    if upload is None:
+        return api_error("Choose a CSV file to import.", 400)
+    try:
+        products = read_inventory_csv(upload)
+    except (ValueError, csv.Error) as error:
+        return api_error(f"Could not import CSV: {error}", 400)
+
+    added = 0
+    updated = 0
+    try:
+        with closing(connect_db()) as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for product in products:
+                existing_item = None
+                if product["item_code"]:
+                    existing_item = connection.execute(
+                        """
+                        SELECT id, quantity, reorder_level, unit_cost
+                        FROM items WHERE user_id = ? AND item_code = ?
+                        """,
+                        (g.api_user["id"], product["item_code"]),
+                    ).fetchone()
+                if existing_item is None:
+                    existing_item = connection.execute(
+                        """
+                        SELECT id, quantity, reorder_level, unit_cost
+                        FROM items WHERE user_id = ? AND name = ? COLLATE NOCASE
+                        """,
+                        (g.api_user["id"], product["name"]),
+                    ).fetchone()
+
+                reorder_level = product["reorder_level"]
+                if reorder_level is None:
+                    reorder_level = existing_item["reorder_level"] if existing_item else 5
+                unit_cost = product["unit_cost"]
+                if unit_cost is None and existing_item:
+                    unit_cost = existing_item["unit_cost"]
+
+                if existing_item:
+                    connection.execute(
+                        """
+                        UPDATE items
+                        SET name = ?, category = ?, quantity = ?, reorder_level = ?,
+                            unit_cost = ?, price = ?
+                        WHERE id = ? AND user_id = ?
+                        """,
+                        (
+                            product["name"], product["category"], product["quantity"],
+                            reorder_level, unit_cost, product["price"],
+                            existing_item["id"], g.api_user["id"],
+                        ),
+                    )
+                    quantity_change = (
+                        product["quantity"] - existing_item["quantity"]
+                    )
+                    movement_type = (
+                        "Stock increased" if quantity_change > 0 else "Stock decreased"
+                    )
+                    record_stock_movement(
+                        connection, g.api_user["id"], existing_item["id"],
+                        product["name"], movement_type, quantity_change,
+                        product["quantity"],
+                    )
+                    updated += 1
+                else:
+                    cursor = connection.execute(
+                        """
+                        INSERT INTO items (
+                            user_id, name, category, quantity, reorder_level,
+                            unit_cost, price
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            g.api_user["id"], product["name"], product["category"],
+                            product["quantity"], reorder_level, unit_cost,
+                            product["price"],
+                        ),
+                    )
+                    connection.execute(
+                        "UPDATE items SET item_code = ? WHERE id = ?",
+                        (format_item_code(cursor.lastrowid), cursor.lastrowid),
+                    )
+                    record_stock_movement(
+                        connection, g.api_user["id"], cursor.lastrowid,
+                        product["name"], "Initial stock", product["quantity"],
+                        product["quantity"],
+                    )
+                    added += 1
+            connection.commit()
+    except sqlite3.IntegrityError:
+        return api_error(
+            "Import failed because product names or codes conflict. No rows were imported.",
+            409,
+        )
+    except sqlite3.Error:
+        app.logger.exception("Could not import mobile inventory CSV")
+        return api_error("Could not import inventory. No rows were imported.", 500)
+    return jsonify(added=added, updated=updated)
 
 
 @app.post("/logout")
