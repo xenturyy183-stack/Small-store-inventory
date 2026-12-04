@@ -2,6 +2,7 @@ import os
 import sqlite3
 import tempfile
 import unittest
+from pathlib import Path
 
 from werkzeug.security import generate_password_hash
 
@@ -14,6 +15,7 @@ class MobileApiTests(unittest.TestCase):
         os.close(file_descriptor)
         self.original_database = inventory_app.app.config["DATABASE"]
         self.original_testing = inventory_app.app.config["TESTING"]
+        self.original_mobile_app_file = inventory_app.MOBILE_APP_FILE
         inventory_app.app.config.update(
             DATABASE=self.database_path,
             TESTING=True,
@@ -54,6 +56,7 @@ class MobileApiTests(unittest.TestCase):
             DATABASE=self.original_database,
             TESTING=self.original_testing,
         )
+        inventory_app.MOBILE_APP_FILE = self.original_mobile_app_file
         if os.path.exists(self.database_path):
             os.unlink(self.database_path)
 
@@ -250,6 +253,39 @@ class MobileApiTests(unittest.TestCase):
 
         self.assertEqual(invalid_credentials.status_code, 401)
         self.assertEqual(non_json.status_code, 415)
+
+    def test_android_app_download_is_conditional_and_login_protected(self):
+        response = self.client.get("/download/mobile-app")
+        self.assertEqual(response.status_code, 302)
+
+        with tempfile.NamedTemporaryFile(suffix=".apk", delete=False) as apk_file:
+            apk_file.write(b"test apk content")
+            apk_path = apk_file.name
+        inventory_app.MOBILE_APP_FILE = Path(apk_path)
+        download = None
+        try:
+            login_page = self.client.get("/login")
+            self.assertIn(b"Download the Android app", login_page.data)
+
+            download_client = inventory_app.app.test_client()
+            with download_client.session_transaction() as session:
+                session["user_id"] = self.owner_id
+            download = download_client.get("/download/mobile-app")
+            self.assertEqual(download.status_code, 200)
+            self.assertEqual(
+                download.mimetype,
+                "application/vnd.android.package-archive",
+            )
+            self.assertIn(
+                "attachment; filename=small-store-inventory.apk",
+                download.headers["Content-Disposition"],
+            )
+            self.assertEqual(download.data, b"test apk content")
+            self.assertIn("no-store", download.headers["Cache-Control"])
+        finally:
+            if download is not None:
+                download.close()
+            os.unlink(apk_path)
 
     def test_items_endpoint_rejects_invalid_token(self):
         response = self.client.get(

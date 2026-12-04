@@ -39,6 +39,12 @@
             <span class="nav-number">04</span>
             <span>Snapshots</span>
         </a>
+        {% if mobile_app_available %}
+            <a class="side-link" href="{{ url_for('download_mobile_app') }}">
+                <span class="nav-number">APK</span>
+                <span>Download Android app</span>
+            </a>
+        {% endif %}
     </nav>
 
     <div class="sidebar-spacer"></div>

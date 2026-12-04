@@ -21,6 +21,7 @@ from flask import (
     redirect,
     render_template,
     request,
+    send_file,
     session,
     url_for,
 )
@@ -31,6 +32,7 @@ from werkzeug.security import check_password_hash, generate_password_hash
 PROJECT_DIR = Path(__file__).resolve().parent
 INVENTORY_FILE = PROJECT_DIR / "inventory.json"
 DATABASE_FILE = PROJECT_DIR / "inventory.sqlite3"
+MOBILE_APP_FILE = PROJECT_DIR / "static" / "downloads" / "small-store-inventory.apk"
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
 API_TOKEN_MAX_AGE_SECONDS = 60 * 60 * 24
 
@@ -202,7 +204,10 @@ def csrf_token():
 
 @app.context_processor
 def inject_csrf_token():
-    return {"csrf_token": csrf_token}
+    return {
+        "csrf_token": csrf_token,
+        "mobile_app_available": MOBILE_APP_FILE.is_file(),
+    }
 
 
 def csv_attachment(filename, headers, rows):
@@ -1432,6 +1437,22 @@ def logout():
     session.clear()
     flash("You have been logged out.", "success")
     return redirect(url_for("login"))
+
+
+@app.get("/download/mobile-app")
+@login_required
+def download_mobile_app():
+    if not MOBILE_APP_FILE.is_file():
+        return "The Android app download is not available yet.", 404
+    response = send_file(
+        MOBILE_APP_FILE,
+        mimetype="application/vnd.android.package-archive",
+        as_attachment=True,
+        download_name="small-store-inventory.apk",
+        conditional=True,
+    )
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @app.get("/movements")
