@@ -12,7 +12,19 @@ from contextlib import closing
 from functools import wraps
 from pathlib import Path
 
-from flask import Flask, Response, flash, g, redirect, render_template, request, session, url_for
+from flask import (
+    Flask,
+    Response,
+    flash,
+    g,
+    jsonify,
+    redirect,
+    render_template,
+    request,
+    session,
+    url_for,
+)
+from itsdangerous import BadSignature, URLSafeTimedSerializer
 from werkzeug.security import check_password_hash, generate_password_hash
 
 
@@ -20,6 +32,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 INVENTORY_FILE = PROJECT_DIR / "inventory.json"
 DATABASE_FILE = PROJECT_DIR / "inventory.sqlite3"
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
+API_TOKEN_MAX_AGE_SECONDS = 60 * 60 * 24
 
 app = Flask(__name__)
 app.config.update(
@@ -214,7 +227,7 @@ def spreadsheet_text(value):
 
 @app.before_request
 def protect_post_requests():
-    if request.method == "POST":
+    if request.method == "POST" and request.endpoint != "api_login":
         submitted_token = request.form.get("csrf_token", "")
         stored_token = session.get("_csrf_token", "")
         if not stored_token or not secrets.compare_digest(submitted_token, stored_token):
@@ -236,6 +249,41 @@ def login_required(view):
     def wrapped_view(**kwargs):
         if g.user is None:
             return redirect(url_for("login"))
+        return view(**kwargs)
+
+    return wrapped_view
+
+
+def api_token_serializer():
+    return URLSafeTimedSerializer(app.config["SECRET_KEY"], salt="mobile-api")
+
+
+def api_token_required(view):
+    @wraps(view)
+    def wrapped_view(**kwargs):
+        authorization = request.headers.get("Authorization", "")
+        scheme, separator, token = authorization.partition(" ")
+        if scheme.lower() != "bearer" or not separator or not token:
+            return jsonify(error="Bearer token required."), 401
+
+        try:
+            payload = api_token_serializer().loads(
+                token, max_age=API_TOKEN_MAX_AGE_SECONDS
+            )
+        except BadSignature:
+            return jsonify(error="Invalid or expired bearer token."), 401
+
+        if not isinstance(payload, dict) or type(payload.get("user_id")) is not int:
+            return jsonify(error="Invalid or expired bearer token."), 401
+
+        with closing(connect_db()) as connection:
+            g.api_user = connection.execute(
+                "SELECT id, username FROM users WHERE id = ?",
+                (payload["user_id"],),
+            ).fetchone()
+        if g.api_user is None:
+            return jsonify(error="Invalid or expired bearer token."), 401
+
         return view(**kwargs)
 
     return wrapped_view
@@ -571,6 +619,57 @@ def sign_in():
     session["user_id"] = user["id"]
     csrf_token()
     return redirect(url_for("index"))
+
+
+@app.post("/api/login")
+def api_login():
+    if not request.is_json:
+        return jsonify(error="Send credentials as JSON."), 415
+
+    credentials = request.get_json(silent=True)
+    if not isinstance(credentials, dict):
+        return jsonify(error="A JSON object with username and password is required."), 400
+
+    username = credentials.get("username")
+    password = credentials.get("password")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return jsonify(error="Username and password must be strings."), 400
+
+    with closing(connect_db()) as connection:
+        user = connection.execute(
+            "SELECT id, username, password_hash FROM users WHERE username = ?",
+            (username.strip(),),
+        ).fetchone()
+
+    if user is None or not check_password_hash(user["password_hash"], password):
+        return jsonify(error="Invalid username or password."), 401
+
+    response = jsonify(
+        access_token=api_token_serializer().dumps({"user_id": user["id"]}),
+        token_type="Bearer",
+        expires_in=API_TOKEN_MAX_AGE_SECONDS,
+    )
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/api/items")
+@api_token_required
+def api_items():
+    with closing(connect_db()) as connection:
+        items = connection.execute(
+            """
+            SELECT id, name, category, quantity, reorder_level, item_code, price
+            FROM items
+            WHERE user_id = ?
+            ORDER BY id
+            """,
+            (g.api_user["id"],),
+        ).fetchall()
+
+    response = jsonify(items=[dict(item) for item in items])
+    response.headers["Cache-Control"] = "no-store"
+    return response
 
 
 @app.post("/logout")
