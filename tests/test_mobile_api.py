@@ -189,6 +189,15 @@ class MobileApiTests(unittest.TestCase):
         self.assertEqual(detail.status_code, 200)
         self.assertEqual(detail.json["snapshot"]["product_count"], 1)
         self.assertEqual(len(detail.json["items"]), 1)
+        snapshot_export = self.client.get(
+            f"/api/snapshots/{snapshot_id}/export",
+            headers=headers,
+        )
+        self.assertEqual(snapshot_export.status_code, 200)
+        self.assertIn(
+            "inventory-snapshot",
+            snapshot_export.headers["Content-Disposition"],
+        )
 
         valuation = self.client.get("/api/valuation", headers=headers)
         self.assertEqual(valuation.status_code, 200)
