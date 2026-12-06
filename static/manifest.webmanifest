@@ -1,0 +1,19 @@
+{
+  "id": "/",
+  "name": "Small Store Inventory",
+  "short_name": "Small Store",
+  "description": "Manage products, stock levels, and inventory reports.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f5f2e9",
+  "theme_color": "#28523d",
+  "icons": [
+    {
+      "src": "/static/icons/store.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

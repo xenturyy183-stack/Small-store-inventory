@@ -33,6 +33,7 @@ PROJECT_DIR = Path(__file__).resolve().parent
 INVENTORY_FILE = PROJECT_DIR / "inventory.json"
 DATABASE_FILE = PROJECT_DIR / "inventory.sqlite3"
 MOBILE_APP_FILE = PROJECT_DIR / "static" / "downloads" / "small-store-inventory.apk"
+SERVICE_WORKER_FILE = PROJECT_DIR / "static" / "service-worker.js"
 MAX_IMPORT_BYTES = 2 * 1024 * 1024
 API_TOKEN_MAX_AGE_SECONDS = 60 * 60 * 24
 
@@ -1451,6 +1452,18 @@ def download_mobile_app():
         conditional=True,
     )
     response.headers["Cache-Control"] = "private, no-store"
+    return response
+
+
+@app.get("/service-worker.js")
+def service_worker():
+    response = send_file(
+        SERVICE_WORKER_FILE,
+        mimetype="application/javascript",
+        conditional=True,
+    )
+    response.headers["Service-Worker-Allowed"] = "/"
+    response.headers["Cache-Control"] = "no-cache"
     return response
 
 

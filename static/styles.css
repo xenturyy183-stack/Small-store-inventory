@@ -1066,6 +1066,19 @@ th:last-child {
     gap: 6px;
 }
 
+.pwa-install-status {
+    margin: 4px 10px 8px;
+    color: #d3ddd2;
+    font-size: 0.76rem;
+    line-height: 1.45;
+}
+
+.auth-card .pwa-install-status {
+    margin: 8px 0 0;
+    color: var(--muted);
+    text-align: center;
+}
+
 .side-link {
     display: flex;
     min-height: 47px;

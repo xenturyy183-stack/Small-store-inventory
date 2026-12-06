@@ -5,6 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Log in · Small Store Inventory</title>
     <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    {% include "pwa_head.html" %}
 </head>
 <body>
     <main class="auth-layout">
@@ -63,6 +64,10 @@
                         <a href="{{ url_for('download_mobile_app') }}">Download the Android app</a>
                     </p>
                 {% endif %}
+                <p class="auth-switch">
+                    <a href="{{ url_for('login') }}" data-pwa-install>Install the desktop app</a>
+                </p>
+                <p class="pwa-install-status" data-pwa-status role="status" aria-live="polite" hidden></p>
             </section>
         </section>
     </main>

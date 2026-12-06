@@ -45,6 +45,11 @@
                 <span>Download Android app</span>
             </a>
         {% endif %}
+        <a class="side-link" href="{{ url_for('index') }}" data-pwa-install>
+            <span class="nav-number">APP</span>
+            <span>Install desktop app</span>
+        </a>
+        <p class="pwa-install-status" data-pwa-status role="status" aria-live="polite" hidden></p>
     </nav>
 
     <div class="sidebar-spacer"></div>

@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 import tempfile
@@ -266,6 +267,19 @@ class MobileApiTests(unittest.TestCase):
         try:
             login_page = self.client.get("/login")
             self.assertIn(b"Download the Android app", login_page.data)
+            self.assertLess(
+                login_page.data.index(b"Download the Android app"),
+                login_page.data.index(b"Install the desktop app"),
+            )
+
+            with self.client.session_transaction() as browser_session:
+                browser_session["user_id"] = self.owner_id
+            dashboard_page = self.client.get("/")
+            self.assertEqual(dashboard_page.status_code, 200)
+            self.assertLess(
+                dashboard_page.data.index(b"Download Android app"),
+                dashboard_page.data.index(b"Install desktop app"),
+            )
 
             download = self.client.get("/download/mobile-app")
             self.assertEqual(download.status_code, 200)
@@ -283,6 +297,31 @@ class MobileApiTests(unittest.TestCase):
             if download is not None:
                 download.close()
             os.unlink(apk_path)
+
+    def test_pwa_manifest_service_worker_and_install_link(self):
+        manifest = self.client.get("/static/manifest.webmanifest")
+        self.assertEqual(manifest.status_code, 200)
+        manifest_data = json.loads(manifest.data)
+        self.assertEqual(manifest_data["display"], "standalone")
+        self.assertEqual(manifest_data["scope"], "/")
+        icon = self.client.get(manifest_data["icons"][0]["src"])
+        self.assertEqual(icon.status_code, 200)
+        icon.close()
+        manifest.close()
+
+        service_worker = self.client.get("/service-worker.js")
+        self.assertEqual(service_worker.status_code, 200)
+        self.assertEqual(
+            service_worker.headers["Service-Worker-Allowed"],
+            "/",
+        )
+        self.assertIn("no-cache", service_worker.headers["Cache-Control"])
+        self.assertIn(b"startsWith(\"/static/\")", service_worker.data)
+        service_worker.close()
+
+        login_page = self.client.get("/login")
+        self.assertIn(b'rel="manifest"', login_page.data)
+        self.assertIn(b"Install the desktop app", login_page.data)
 
     def test_items_endpoint_rejects_invalid_token(self):
         response = self.client.get(
