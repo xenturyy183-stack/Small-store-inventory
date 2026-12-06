@@ -1077,6 +1077,12 @@ html.pwa-standalone .pwa-download-link {
     display: none;
 }
 
+@media (display-mode: standalone) {
+    .pwa-download-link {
+        display: none;
+    }
+}
+
 .auth-card .pwa-install-status {
     margin: 8px 0 0;
     color: var(--muted);

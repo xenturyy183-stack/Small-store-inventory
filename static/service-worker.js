@@ -1,4 +1,4 @@
-const CACHE_NAME = "small-store-static-v1";
+const CACHE_NAME = "small-store-static-v2";
 
 self.addEventListener("install", (event) => {
   event.waitUntil(

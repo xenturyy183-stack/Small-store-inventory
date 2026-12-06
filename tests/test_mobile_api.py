@@ -318,6 +318,7 @@ class MobileApiTests(unittest.TestCase):
             "/",
         )
         self.assertIn("no-cache", service_worker.headers["Cache-Control"])
+        self.assertIn(b"small-store-static-v2", service_worker.data)
         self.assertIn(b"startsWith(\"/static/\")", service_worker.data)
         service_worker.close()
 
