@@ -60,11 +60,11 @@
                 </form>
                 <p class="auth-switch">New here? <a href="{{ url_for('register') }}">Create an account</a></p>
                 {% if mobile_app_available %}
-                    <p class="auth-switch">
+                    <p class="auth-switch pwa-download-link">
                         <a href="{{ url_for('download_mobile_app') }}">Download the Android app</a>
                     </p>
                 {% endif %}
-                <p class="auth-switch">
+                <p class="auth-switch pwa-download-link">
                     <a href="{{ url_for('login') }}" data-pwa-install>Install the desktop app</a>
                 </p>
                 <p class="pwa-install-status" data-pwa-status role="status" aria-live="polite" hidden></p>

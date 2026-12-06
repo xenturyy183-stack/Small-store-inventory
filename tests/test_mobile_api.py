@@ -271,6 +271,7 @@ class MobileApiTests(unittest.TestCase):
                 login_page.data.index(b"Download the Android app"),
                 login_page.data.index(b"Install the desktop app"),
             )
+            self.assertIn(b'class="auth-switch pwa-download-link"', login_page.data)
 
             with self.client.session_transaction() as browser_session:
                 browser_session["user_id"] = self.owner_id
@@ -280,6 +281,7 @@ class MobileApiTests(unittest.TestCase):
                 dashboard_page.data.index(b"Download Android app"),
                 dashboard_page.data.index(b"Install desktop app"),
             )
+            self.assertIn(b'class="side-link pwa-download-link"', dashboard_page.data)
 
             download = self.client.get("/download/mobile-app")
             self.assertEqual(download.status_code, 200)
@@ -322,6 +324,13 @@ class MobileApiTests(unittest.TestCase):
         login_page = self.client.get("/login")
         self.assertIn(b'rel="manifest"', login_page.data)
         self.assertIn(b"Install the desktop app", login_page.data)
+        pwa_script = self.client.get("/static/pwa.js")
+        self.assertIn(b'display-mode: standalone', pwa_script.data)
+        self.assertIn(b'pwa-standalone', pwa_script.data)
+        pwa_script.close()
+        stylesheet = self.client.get("/static/styles.css")
+        self.assertIn(b"html.pwa-standalone .pwa-download-link", stylesheet.data)
+        stylesheet.close()
 
     def test_items_endpoint_rejects_invalid_token(self):
         response = self.client.get(

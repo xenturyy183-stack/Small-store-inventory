@@ -1073,6 +1073,10 @@ th:last-child {
     line-height: 1.45;
 }
 
+html.pwa-standalone .pwa-download-link {
+    display: none;
+}
+
 .auth-card .pwa-install-status {
     margin: 8px 0 0;
     color: var(--muted);

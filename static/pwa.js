@@ -1,5 +1,10 @@
 let installPrompt;
 
+const isStandaloneApp =
+  window.matchMedia("(display-mode: standalone)").matches ||
+  window.navigator.standalone === true;
+document.documentElement.classList.toggle("pwa-standalone", isStandaloneApp);
+
 window.addEventListener("beforeinstallprompt", (event) => {
   event.preventDefault();
   installPrompt = event;

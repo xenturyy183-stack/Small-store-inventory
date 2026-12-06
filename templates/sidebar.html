@@ -40,12 +40,12 @@
             <span>Snapshots</span>
         </a>
         {% if mobile_app_available %}
-            <a class="side-link" href="{{ url_for('download_mobile_app') }}">
+            <a class="side-link pwa-download-link" href="{{ url_for('download_mobile_app') }}">
                 <span class="nav-number">APK</span>
                 <span>Download Android app</span>
             </a>
         {% endif %}
-        <a class="side-link" href="{{ url_for('index') }}" data-pwa-install>
+        <a class="side-link pwa-download-link" href="{{ url_for('index') }}" data-pwa-install>
             <span class="nav-number">APP</span>
             <span>Install desktop app</span>
         </a>
